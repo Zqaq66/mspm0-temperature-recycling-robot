@@ -2,7 +2,7 @@
  * @file  imu_uart_driver.h
  * @brief YbIMU 六轴陀螺仪 UART 驱动 —— 公共接口与硬件定义
  *
- * @note  通信参数: 115200-8-N-1, 25 Hz 自动上报
+ * @note  通信参数: 115200-8-N-1, 100 Hz 自动上报
  *        硬件:    UART1, PA8=TX, PA9=RX（SysConfig 实例名 IMU）
  *        协议帧:  0x7E 0x23 LEN FUNC DATA[0..N-2] CHECKSUM
  */
