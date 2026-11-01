@@ -38,7 +38,7 @@ extern int     track_i2c_err;   /* I2C 读失败次数 */
 extern int     track_base_speed;/* 当前直行基础速度 (在线可调) */
 
 /* ---------------- 速度在线可调 (配合 middle/Key.c 板载按键) ---------------- */
-#define TRACK_SPEED_DEFAULT   250   /* 上电默认直行基础速度 (开环 PWM 0~999) */
+#define TRACK_SPEED_DEFAULT   300   /* 上电默认直行基础速度 (开环 PWM 0~999) */
 #define TRACK_SPEED_MIN       150   /* 可调下限 */
 #define TRACK_SPEED_MAX       900   /* 可调上限 */
 #define TRACK_SPEED_STEP       25   /* 每次按键步进 */

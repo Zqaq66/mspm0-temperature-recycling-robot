@@ -25,6 +25,10 @@
 #define CC_LINE_KD              0.25f
 #define CC_DIFF_SLEW             36
 
+/*
+ * Measured chassis: b=200 mm, d=150 mm, sensor span W=70 mm.
+ * Outer/inner = 5 gives curve ratio 2/3 and a nominal radius of 150 mm.
+ */
 #define CC_TURN_OUTER_PCT        130
 #define CC_TURN_INNER_PCT         26
 #define CC_FIND_SPEED            155
@@ -209,14 +213,22 @@ static void cc_begin_capture(uint32_t now)
 
 static void cc_update_line(TrackLineCandidate *lc)
 {
+    int progress;
+
     Track_ReadOnce();
     Track_LineCandidateUpdate(lc);
-    if (lc->valid)
+    progress = cc_progress_deg(cc_yaw);
+    if (lc->valid && ((cc_phase != CORNER_PHASE_ARC) ||
+                       (progress >= (int)CC_LINE_START_DEG)))
     {
         cc_line_pos = lc->pos;
         cc_last_line_pos = lc->pos;
         cc_last_line_side = lc->side;
         cc_line_seen_ms = Get_Time();
+    }
+    else if ((!lc->valid) && (cc_phase == CORNER_PHASE_CAPTURE))
+    {
+        cc_line_pos = 350;
     }
 }
 
@@ -259,6 +271,7 @@ int Corner_Start(int dir, int target_deg, int base_speed)
     cc_target_yaw = cc_norm180(yaw + (float)dir * (float)target_deg);
     cc_yaw = yaw;
     cc_last_yaw = yaw;
+    cc_last_sample_ms = now;
     cc_rate = 0.0f;
     cc_diff = dir * (cc_common_speed() - (cc_base_speed * CC_TURN_INNER_PCT) / 100);
     cc_line_pos = -1;
@@ -348,7 +361,9 @@ void Corner_Update(void)
         diff_cmd -= cc_round(CC_KD * rate);
         if ((progress >= (int)CC_LINE_START_DEG) && lc.valid)
         {
-            diff_cmd += cc_round(CC_LINE_KP * (float)(lc.pos - 350));
+            float line_weight = (cc_iabs(remaining) <= 15) ? 1.0f : 0.20f;
+            diff_cmd += cc_round(CC_LINE_KP * line_weight *
+                                 (float)(lc.pos - 350));
         }
         diff_cmd = cc_clamp(diff_cmd, -diff_limit, diff_limit);
         if (diff_cmd > cc_diff + CC_DIFF_SLEW) diff_cmd = cc_diff + CC_DIFF_SLEW;
@@ -427,7 +442,11 @@ void Corner_Update(void)
     case CORNER_PHASE_CAPTURE:
         common = CC_CAPTURE_SPEED;
         diff_limit = cc_diff_limit(common);
-        diff_cmd = cc_round(CC_LINE_KP * (float)(cc_line_pos - 350));
+        {
+            float line_weight = (cc_iabs(remaining) <= 15) ? 1.0f : 0.25f;
+            diff_cmd = cc_round(CC_LINE_KP * line_weight *
+                                (float)(cc_line_pos - 350));
+        }
         diff_cmd += cc_round(CC_HEAD_KP * cc_norm180(cc_target_yaw - yaw) * 0.35f);
         diff_cmd -= cc_round(CC_HEAD_KD * rate * 0.35f);
         diff_cmd = cc_clamp(diff_cmd, -diff_limit, diff_limit);

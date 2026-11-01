@@ -83,6 +83,7 @@
 #include "Key.h"            /* 板载按键: 速度在线可调 */
 #include "imu_uart_driver.h"/* IMU: YbIMU UART 驱动 (UART1 PA8=TX/PA9=RX) */
 #include "ImuTurn.h"        /* IMU 转向/保向: 转到指定角度 / 保持指定角度 */
+#include "CornerCtrl.h"     /* 连续圆弧转弯 + 主动找线 */
 #include "Mission.h"        /* 任务状态机: 循迹->路口->转向->工作->恢复循迹 (路线表在 Mission.c) */
 #include "MLX90614.h"       /* 红外测温 MLX90614 (I2C0 0x5A, 与灰度共用总线) */
 #include "TW.h"             /* 语音播报: Voice_0/Voice_1 -> UART0 */
@@ -229,7 +230,19 @@ static void LCD_imu(int row)
         yaw = (int)((y >= 0.0f) ? (y + 0.5f) : (y - 0.5f));
     }
 
-    if (ImuTurn_IsBusy())                        /* 转向/保向中: 当前角 + 剩余角 */
+    if (Corner_IsBusy())                         /* 圆弧/找线中: 当前角 + 剩余角 */
+    {
+        char ph = 'A';
+        int  cp = Corner_GetPhase();
+
+        if (cp == CORNER_PHASE_FIND)    ph = 'F';
+        if (cp == CORNER_PHASE_CAPTURE) ph = 'C';
+
+        sprintf(buf, "Y%+4d E%+4d %c",
+                Corner_GetYaw(), Corner_GetRemainingDeg(), ph);
+        lcd_row(LCD_Y(row), buf, YELLOW);
+    }
+    else if (ImuTurn_IsBusy())                   /* 回退原地转/保向: 当前角 + 剩余角 */
     {
 #if LCD_DEBUG
         int w = (int)ImuTurn_GetRate();          /* 调试时补上相位和角速度 (调转向参数用) */
