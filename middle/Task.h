@@ -16,8 +16,8 @@ void Scheduler_Run(void);
 
 /* 用户任务函数 (弱函数, 实现在 empty.c) */
 void APP_Task_5ms(void);      /* 循迹/任务状态机推进 */
-void APP_Task_10ms(void);     /* 按键事件: 单击启停 / 长按调速 */
-void APP_Task_20ms(void);     /* IMU 姿态帧解析 */
+void APP_Task_10ms(void);     /* IMU 帧解析 + 按键事件 */
+void APP_Task_20ms(void);     /* 保留调度槽 */
 void APP_Task_100ms(void);    /* LCD 文字影子 */
 void APP_Task_1000ms(void);   /* 授时轮询 */
 

@@ -103,8 +103,7 @@ void IMU_Init(void);
 
 /**
  * @brief IMU 数据轮询处理 (消费环形缓冲区，解析帧)
- * @note  应在调度器任务中周期性调用 (推荐 20 ms)
- *        传感器以 25 Hz 自动上报，20ms 周期确保不丢帧
+ * @note  连续圆弧控制使用 100 Hz 上报和 10 ms 解析周期。
  */
 void IMU_Process(void);
 
@@ -117,6 +116,13 @@ void IMU_Process(void);
  * @note  阻塞发送 (轮询 TX)，单帧 < 1 ms
  */
 int  IMU_SendCommand(uint8_t function, const uint8_t *params, uint8_t param_len);
+
+/**
+ * @brief 设置 IMU 自动上报频率
+ * @param hz 10~100 Hz
+ * @return 0=成功, -1=参数错误
+ */
+int  IMU_SetOutputRate(uint8_t hz);
 
 /* ---- 传感器数据读取 (非阻塞，读取最近一次自动上报的缓存值) ---- */
 int  IMU_GetAccelerometer(float out[3]);

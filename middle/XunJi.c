@@ -187,6 +187,10 @@ int track_base_speed  = TRACK_SPEED_DEFAULT;    /* 对外只读副本 */
 static uint8_t reset_req = 0;                   /* 1 = 下一拍清历史状态 */
 static uint8_t drive_en  = 1;                   /* 0 = 观察模式: 照跑算法但不驱动电机 (Track_SetDrive) */
 
+static uint8_t lc_run       = 0;
+static int16_t lc_last_pos  = 350;
+static int8_t  lc_last_side = 0;
+
 /* 左右输出统一出口 (TRACK_LR_SWAP 在这里起作用) */
 static void track_output(int left, int right)
 {
@@ -238,6 +242,9 @@ void Track_StepSpeed(int dir)
  *-------------------------------------------------------------------------*/
 void Track_Reset(void)
 {
+    lc_run = 0;
+    lc_last_pos = 350;
+    lc_last_side = 0;
     reset_req = 1;
 }
 
@@ -850,6 +857,87 @@ int Track_LineCentered(void)
     if ((track_bits & 0x18) != 0) return 0;      /* bit3/bit4 必须都压线 */
     if (track_nblack > LINE_MAX_BLACK) return 0;          /* 宽黑块 (口子/拐角) 不算 */
     return 1;
+}
+
+void Track_LineCandidateReset(void)
+{
+    lc_run       = 0;
+    lc_last_pos  = 350;
+    lc_last_side = 0;
+}
+
+/* 只评价最近一帧 Track_ReadOnce 的快照，不写电机。 */
+void Track_LineCandidateUpdate(TrackLineCandidate *out)
+{
+    uint8_t mask;
+    uint8_t run_now = 0;
+    uint8_t run_max = 0;
+    int     sum = 0;
+    int     i;
+    int16_t pos = 350;
+    int8_t  side = 0;
+    uint8_t thin;
+
+    if (out == 0) return;
+
+    mask = (uint8_t)((~track_bits) & 0xFFU);
+    for (i = 0; i < 8; i++)
+    {
+        if ((mask & (1U << i)) != 0U)
+        {
+            sum += i * 100;
+            run_now++;
+            if (run_now > run_max) run_max = run_now;
+        }
+        else
+        {
+            run_now = 0;
+        }
+    }
+
+    if (track_nblack > 0)
+    {
+        pos = (int16_t)(sum / track_nblack);
+    }
+    if (pos < 315)      side = -1;
+    else if (pos > 385) side =  1;
+
+    out->count      = (uint8_t)track_nblack;
+    out->black_mask = mask;
+    out->pos        = pos;
+    out->side       = side;
+    out->broad      = ((track_nblack >= 6) || (run_max >= 5)) ? 1U : 0U;
+
+    thin = ((track_nblack >= 1) && (track_nblack <= 4) &&
+            (run_max == (uint8_t)track_nblack) && !out->broad) ? 1U : 0U;
+
+    if (thin)
+    {
+        int16_t dpos = (int16_t)(pos - lc_last_pos);
+
+        if (dpos < 0) dpos = (int16_t)-dpos;
+
+        if ((lc_run > 0) && (dpos <= 250) &&
+            ((side == lc_last_side) || (side == 0) || (lc_last_side == 0)))
+        {
+            if (lc_run < 250) lc_run++;
+        }
+        else
+        {
+            lc_run = 1;
+        }
+        lc_last_pos  = pos;
+        lc_last_side = side;
+    }
+    else
+    {
+        lc_run = 0;
+    }
+
+    out->valid  = (lc_run >= 2U) ? 1U : 0U;
+    out->stable = ((lc_run >= 4U) &&
+                   ((mask & 0x18U) == 0x18U) &&
+                   (track_nblack <= LINE_MAX_BLACK)) ? 1U : 0U;
 }
 
 /*---------------------------------------------------------------------------

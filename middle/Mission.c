@@ -23,6 +23,7 @@
 #include "Mission.h"
 #include "XunJi.h"
 #include "ImuTurn.h"
+#include "CornerCtrl.h"
 #include "Motor.h"
 #include "Timer.h"
 #include "stdio.h"
@@ -412,6 +413,7 @@ void Mission_Init(void)
     ts_state            = TS_IDLE;
     ms_fail             = 0;
     ms_sync_now(Get_Time());
+    Corner_Init();
     Track_Detect(1);                /* 上电保证判定是打开的 */
 }
 
@@ -430,6 +432,7 @@ void Mission_Start(void)
     ts_state            = TS_IDLE;
     ms_fail             = 0;
     ms_sync_now(Get_Time());
+    Corner_Init();
     Track_Detect(1);                /* 打开岔路/普通弯判定 */
     Track_Suppress(MS_START_GUARD_MS);  /* 起步保护: 先离开停车线, 再开始认事件 */
     Track_Reset();                  /* 清循迹的丢线计时/PD 历史 (+ XunJi 里清路口/岔路事件) */
@@ -438,6 +441,7 @@ void Mission_Start(void)
 
 void Mission_Stop(void)
 {
+    Corner_Abort();
     ImuTurn_Stop();                 /* 转向中就先停它 */
     ms_finish();
 }
@@ -448,6 +452,15 @@ char Mission_GetSub(void)
 {
     if (!ms_active)             return 'D';
     if (ms_sub == SUB_STOP)     return 'S';
+    if (Corner_IsBusy())
+    {
+        int ph = Corner_GetPhase();
+        if (ph == CORNER_PHASE_ARC)     return 'A';
+        if (ph == CORNER_PHASE_BLEND)   return 'B';
+        if (ph == CORNER_PHASE_FIND)    return 'F';
+        if (ph == CORNER_PHASE_CAPTURE) return 'C';
+    }
+    if (ImuTurn_IsBusy())       return 'T';
     if (ts_state == TS_FIND_F || ts_state == TS_FIND_B) return 'F';   /* 直进/直退找线 */
     if (ts_state == TS_ARC_A  || ts_state == TS_ARC_B)  return 'A';   /* 弧线找线 */
     if (ts_state == TS_SCAN   || ts_state == TS_BACK)   return 'X';   /* 原地扫 */
@@ -849,20 +862,40 @@ void Mission_Run(void)
                         ms_cross_t0    = now;
                         ms_thru_ok     = 0;
                     }
-                    else                                  /* arg=±1: 按表拐 90 (方向写死在表里) */
+                    else                                  /* arg=±1: 连续圆弧转 90 (方向写死在表里) */
                     {
-                        ms_cross_phase = 1;
-                        turn_seq_start((s->arg > 0) ? +1 : -1, 0, MS_ADV_MS);
+                        if (Corner_Start((s->arg > 0) ? +1 : -1, 90,
+                                         Track_GetBaseSpeed()) == 0)
+                        {
+                            ms_cross_phase = 1;
+                            ms_auto_turn   = 1;
+                            Track_Reset();
+                        }
+                        else
+                        {
+                            ms_fail = 2;
+                            ms_finish();
+                            return;
+                        }
                     }
                 }
             }
-            else if (ms_cross_phase == 1)                 /* ② 前移 + 原地转 90 + 找线兜底 */
+            else if (ms_cross_phase == 1)                 /* ② 连续圆弧 + 主动找线 */
             {
                 ms_busy = 1;
-                if (turn_seq_update())
+                Corner_Update();
+                if (!Corner_IsBusy())
                 {
+                    if (Corner_GetFail() != CORNER_FAIL_NONE)
+                    {
+                        ms_fail = 2;
+                        ms_finish();
+                        return;
+                    }
                     ms_cross_phase = 0;
-                    ms_enter_stop(now);
+                    ms_auto_turn   = 0;
+                    Track_Reset();
+                    ms_next_step(now);
                     return;
                 }
             }
@@ -881,7 +914,9 @@ void Mission_Run(void)
                     ((now - ms_cross_t0) >= (uint32_t)MS_THRU_MAX_MS))
                 {
                     ms_cross_phase = 0;
-                    ms_enter_stop(now);
+                    ms_auto_turn   = 0;
+                    Track_Reset();
+                    ms_next_step(now);
                     return;
                 }
                 Motor_SetLeftPWM(MS_BLIND_SPEED);
@@ -895,24 +930,37 @@ void Mission_Run(void)
                 ms_do_track();
                 if (Track_TakeCorner())                   /* 线从阵列侧面整段离开 = 到弯了 */
                 {
+                    if (Corner_Start((s->arg > 0) ? +1 : -1, 90,
+                                     Track_GetBaseSpeed()) != 0)
+                    {
+                        ms_fail = 2;
+                        ms_finish();
+                        return;
+                    }
                     ms_turn_started = 1;
                     ms_turn_seq_on  = 1;
                     ms_auto_turn    = 1;                  /* 序列进行中: 本步不判超时/退出条件 */
-                    turn_seq_start((s->arg > 0) ? +1 : -1, 0, MS_ADV_MS);
                     Track_Reset();
                 }
             }
-            else                                          /* 转弯序列: 前移 + 转 90 + 找线兜底 */
+            else                                          /* 转弯序列: 连续圆弧 + 主动找线 */
             {
                 ms_busy = 1;
-                if (turn_seq_update())
+                Corner_Update();
+                if (!Corner_IsBusy())
                 {
+                    if (Corner_GetFail() != CORNER_FAIL_NONE)
+                    {
+                        ms_fail = 2;
+                        ms_finish();
+                        return;
+                    }
                     ms_turn_seq_on = 0;
                     ms_auto_turn   = 0;
                     Track_Detect(1);
                     Track_Suppress(TRACK_SUPPRESS_MS);
                     Track_Reset();
-                    if (ms_active) ms_enter_stop(now);
+                    if (ms_active) ms_next_step(now);
                 }
             }
             break;
@@ -925,74 +973,41 @@ void Mission_Run(void)
             }
             break;
 
-        case MS_TURN:                                     /* 定角转 (IMU): arg = ±90 / ±180
-                                                           *   180 掉头: 不前移, 直接原地转 (前移会把车带出工作位)
-                                                           *   90 度   : 走统一转弯序列 (前移 + 转 + 找线兜底)
-                                                           * ★ 拐弯一律用 MS_CROSS (方向写死在表里);
-                                                           *   MS_TURN 只留给掉头这类"必须定角"的场合。 */
-            if ((s->arg >= 180) || (s->arg <= -180))       /* ---- 掉头: 拆成两次 90 度转 ---- */
-            {
-                /* ★ 不要把 180 度交给 ImuTurn 一次转: 它的"剩余角"是按【归一化差】算的,
-                 *   转 180 度会踩到 ±180 边界 —— 过半程后那个差的符号会自然翻过来,
-                 *   于是被"越走越远"判据中止。实测 (2026-10-13 两次上板): 掉头只转一半,
-                 *   T180 r4 e-81 / e-85。拆成两段 90 度永远不碰边界, 走已验证的那条路。 */
-                int hd = (s->arg > 0) ? +90 : -90;
-
-                if (!ms_turn_started)                          /* 第一段 90 */
-                {
-                    ms_turn_half = 0;
-                    if (!ImuTurn_IsBusy() && (ImuTurn_TurnDeg(hd, 0) == 0))
-                    {
-                        ms_turn_started = 1;
-                        Track_Reset();
-                        printf("TGO %+d a-1 (1/2)\r\n", hd);
-                    }
-                    ms_busy = 1;                               /* 起不来就下拍再试; 由本步 timeout 兜底 */
-                }
-                else if (!ImuTurn_IsBusy())                    /* 一段转完 */
-                {
-                    if (ms_turn_half < 1)                      /* 还有第二段 90 */
-                    {
-                        if (ImuTurn_TurnDeg(hd, 0) == 0)
-                        {
-                            ms_turn_half = 1;
-                            printf("TGO %+d (2/2)\r\n", hd);
-                        }
-                        ms_busy = 1;
-                    }
-                    else                                       /* 两段都完 -> 报总结果 */
-                    {
-                        /* r = 结束原因: 0 到位 / 1 被停 / 2 IMU 掉线 / 3 超时 / 4 越走越远(被顶住)
-                         * e = 还差多少度   y = 当前航向 */
-                        printf("T180 r%d e%+d y%+d\r\n",
-                               ImuTurn_GetDoneReason(), (int)ImuTurn_GetDiff(), (int)ImuTurn_GetYaw());
-                        if (ImuTurn_GetDoneReason() != 0) ms_fail = 2;
-                    }
-                }
-                else ms_busy = 1;                              /* 正在转 */
-                break;
-            }
-
+        case MS_TURN:                                     /* 连续定角转弯: arg = ±90 / ±180 */
             if (!ms_turn_seq_on)
             {
-                ms_turn_started = 1;                          /* MS_EX_TURN 还要用它 */
+                int dir = (s->arg >= 0) ? +1 : -1;
+                int deg = (s->arg >= 0) ? (int)s->arg : -(int)s->arg;
+
+                if (Corner_Start(dir, deg, Track_GetBaseSpeed()) != 0)
+                {
+                    ms_fail = 2;
+                    ms_finish();
+                    return;
+                }
+                ms_turn_started = 1;
                 ms_turn_seq_on  = 1;
-                ms_auto_turn    = 1;                          /* 复用: 序列进行中 -> 本步不判超时/退出条件 */
-                turn_seq_start(0, (int)s->arg, MS_TURN_ADV_MS);   /* 0 = 侧向不用 (角度已给定) */
+                ms_auto_turn    = 1;
                 Track_Reset();
                 return;
             }
 
-            ms_busy = 1;                                      /* 序列没做完 -> 别判退出条件 */
-            if (turn_seq_update())                            /* 整段 (前移 + 转 + 找线) 做完 */
+            ms_busy = 1;
+            Corner_Update();
+            if (!Corner_IsBusy())
             {
+                if (Corner_GetFail() != CORNER_FAIL_NONE)
+                {
+                    ms_fail = 2;
+                    ms_finish();
+                    return;
+                }
                 ms_turn_seq_on = 0;
                 ms_auto_turn   = 0;
-                Track_Detect(1);                              /* 与 ms_do_track 收尾一致 */
+                Track_Detect(1);
                 Track_Suppress(TRACK_SUPPRESS_MS);
                 Track_Reset();
-                /* 序列自己报错收工时 (NOLINE / TURN fail) ms_active 已经 0 -> 别再改子状态 */
-                if (ms_active) ms_enter_stop(now);
+                if (ms_active) ms_next_step(now);
             }
             return;
 

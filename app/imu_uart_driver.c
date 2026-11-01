@@ -315,6 +315,19 @@ int IMU_SendCommand(uint8_t function, const uint8_t *params, uint8_t param_len)
     return 0;
 }
 
+int IMU_SetOutputRate(uint8_t hz)
+{
+    uint8_t payload[2];
+
+    if ((hz < 10U) || (hz > 100U)) {
+        return -1;
+    }
+
+    payload[0] = hz;
+    payload[1] = 0x5FU;
+    return IMU_SendCommand(IMU_FUNC_SET_FREQ, payload, 2U);
+}
+
 /*===========================================================================
  * 7. UART0 Ó²¼þ³õÊ¼»¯ / Manual UART0 Hardware Initialization
  *===========================================================================*/
@@ -341,6 +354,9 @@ void IMU_Init(void)
     NVIC_ClearPendingIRQ(IMU_UART_INT_IRQN);
     NVIC_SetPriority(IMU_UART_INT_IRQN, IMU_UART_IRQ_PRIORITY);
     NVIC_EnableIRQ(IMU_UART_INT_IRQN);
+
+    /* Continuous arc control needs fresh yaw; this command has no reply. */
+    (void)IMU_SetOutputRate(100U);
 }
 
 /*===========================================================================

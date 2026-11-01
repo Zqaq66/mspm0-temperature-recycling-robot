@@ -119,4 +119,18 @@ int  Track_LineFound(void);
 int  Track_LineCentered(void); /* 1 = 细线正压在阵列正中 (bit3/bit4 压线 且 总压线 <= 3)
                                 *   转弯的"传感器出口"判据: 成立 = 车已经转到位 + 线在车轴正下方 */
 
+typedef struct
+{
+    uint8_t valid;       /* 1 = 当前是可信窄线候选 */
+    uint8_t stable;      /* 1 = 候选线已在阵列中心稳定多帧 */
+    uint8_t broad;       /* 1 = 当前是大面积黑，不能当作出弯线 */
+    uint8_t count;       /* 压线路数 */
+    uint8_t black_mask;  /* bit=1 表示压线 */
+    int16_t pos;         /* 0~700，中心 350 */
+    int8_t  side;        /* -1=左, 0=中, +1=右 */
+} TrackLineCandidate;
+
+void Track_LineCandidateReset(void);
+void Track_LineCandidateUpdate(TrackLineCandidate *out);
+
 #endif
