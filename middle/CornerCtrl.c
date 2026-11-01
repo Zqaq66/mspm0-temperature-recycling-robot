@@ -22,7 +22,6 @@
 #define CC_HEAD_KP              2.0f
 #define CC_HEAD_KD              0.70f
 #define CC_LINE_KP              1.20f
-#define CC_LINE_KD              0.25f
 #define CC_DIFF_SLEW             36
 
 /*
@@ -35,7 +34,6 @@
 #define CC_FIND_AMP_STEP          8
 #define CC_FIND_MAX_AMP           32
 #define CC_FIND_LEG_MS           220U
-#define CC_FIND_SETTLE_MS         40U
 #define CC_FIND_STEPS              8
 
 #define CC_CAPTURE_SPEED         175
@@ -46,8 +44,9 @@ static uint8_t  cc_phase       = CORNER_PHASE_IDLE;
 static uint8_t  cc_fail_code   = CORNER_FAIL_NONE;
 static int8_t   cc_dir         = 1;
 static int      cc_base_speed  = 250;
-static float    cc_start_yaw   = 0.0f;
-static float    cc_target_yaw  = 0.0f;
+static float    cc_target_rel  = 0.0f;
+static float    cc_rel_yaw     = 0.0f;
+static float    cc_last_raw_yaw = 0.0f;
 static float    cc_yaw         = 0.0f;
 static float    cc_rate        = 0.0f;
 static float    cc_last_yaw    = 0.0f;
@@ -73,6 +72,14 @@ static float cc_norm180(float a)
     while (a > 180.0f)  a -= 360.0f;
     while (a < -180.0f) a += 360.0f;
     return a;
+}
+
+static float cc_dir_delta(float d)
+{
+    d = cc_norm180(d);
+    if ((cc_dir > 0) && (d == -180.0f)) d =  180.0f;
+    if ((cc_dir < 0) && (d ==  180.0f)) d = -180.0f;
+    return d;
 }
 
 static float cc_abs(float a)
@@ -131,12 +138,14 @@ static int cc_imu_read(float *yaw, float *rate)
 
 static int cc_progress_deg(float yaw)
 {
-    return cc_round((float)cc_dir * cc_norm180(yaw - cc_start_yaw));
+    (void)yaw;
+    return cc_round(cc_rel_yaw);
 }
 
 static int cc_remaining_deg(float yaw)
 {
-    return cc_round(cc_norm180(cc_target_yaw - yaw));
+    (void)yaw;
+    return cc_round(cc_target_rel - cc_rel_yaw);
 }
 
 static int cc_common_speed(void)
@@ -211,6 +220,14 @@ static void cc_begin_capture(uint32_t now)
     cc_line_confirm = 0;
 }
 
+static void cc_begin_blend(uint32_t now)
+{
+    cc_phase = CORNER_PHASE_BLEND;
+    cc_state_t0 = now;
+    cc_line_seen_ms = now;
+    cc_line_confirm = 0;
+}
+
 static void cc_update_line(TrackLineCandidate *lc)
 {
     int progress;
@@ -226,7 +243,9 @@ static void cc_update_line(TrackLineCandidate *lc)
         cc_last_line_side = lc->side;
         cc_line_seen_ms = Get_Time();
     }
-    else if ((!lc->valid) && (cc_phase == CORNER_PHASE_CAPTURE))
+    else if ((!lc->valid) &&
+             ((cc_phase == CORNER_PHASE_CAPTURE) ||
+              (cc_phase == CORNER_PHASE_BLEND)))
     {
         cc_line_pos = 350;
     }
@@ -242,6 +261,8 @@ void Corner_Init(void)
     cc_line_confirm = 0;
     cc_last_line_side = 0;
     cc_last_yaw = 0.0f;
+    cc_rel_yaw = 0.0f;
+    cc_last_raw_yaw = 0.0f;
     cc_rate = 0.0f;
     cc_last_sample_ms = Get_Time();
     cc_last_rx_ms = Get_Time();
@@ -267,8 +288,9 @@ int Corner_Start(int dir, int target_deg, int base_speed)
     cc_dir = (int8_t)dir;
     cc_base_speed = (base_speed > 0) ? base_speed : 250;
     if (cc_base_speed < TRACK_SPEED_MIN) cc_base_speed = TRACK_SPEED_MIN;
-    cc_start_yaw = yaw;
-    cc_target_yaw = cc_norm180(yaw + (float)dir * (float)target_deg);
+    cc_target_rel = (float)dir * (float)target_deg;
+    cc_rel_yaw = 0.0f;
+    cc_last_raw_yaw = yaw;
     cc_yaw = yaw;
     cc_last_yaw = yaw;
     cc_last_sample_ms = now;
@@ -317,6 +339,9 @@ void Corner_Update(void)
         cc_fail(CORNER_FAIL_IMU);
         return;
     }
+
+    cc_rel_yaw += cc_dir_delta(yaw - cc_last_raw_yaw);
+    cc_last_raw_yaw = yaw;
     cc_yaw = yaw;
     now = Get_Time();
 
@@ -371,10 +396,10 @@ void Corner_Update(void)
         cc_diff = diff_cmd;
         cc_output(common, cc_diff);
 
-        if ((progress >= (int)CC_LINE_READY_DEG) && lc.stable &&
-            (cc_iabs(remaining) <= (int)CC_TARGET_FAST_DEG))
+        if ((progress >= (int)CC_LINE_READY_DEG) && lc.valid &&
+            (cc_iabs(remaining) <= 20))
         {
-            cc_begin_capture(now);
+            cc_begin_blend(now);
             return;
         }
         if ((cc_iabs(remaining) <= (int)CC_TARGET_TOL_DEG) &&
@@ -394,7 +419,8 @@ void Corner_Update(void)
     case CORNER_PHASE_BLEND:
         common = CC_CAPTURE_SPEED;
         diff_limit = cc_diff_limit(common);
-        diff_cmd = cc_round(CC_HEAD_KP * cc_norm180(cc_target_yaw - yaw));
+        diff_cmd = cc_round(CC_HEAD_KP *
+                            cc_norm180(cc_target_rel - cc_rel_yaw));
         diff_cmd -= cc_round(CC_HEAD_KD * rate);
         if (lc.valid) diff_cmd += cc_round(CC_LINE_KP * (float)(lc.pos - 350));
         diff_cmd = cc_clamp(diff_cmd, -diff_limit, diff_limit);
@@ -402,7 +428,19 @@ void Corner_Update(void)
         cc_output(common, cc_diff);
         if (lc.stable && (cc_iabs(remaining) <= (int)CC_TARGET_FAST_DEG))
         {
-            cc_finish();
+            cc_line_confirm++;
+            if (cc_line_confirm >= CC_LINE_CONFIRM_FRAMES)
+            {
+                cc_finish();
+            }
+        }
+        else
+        {
+            cc_line_confirm = 0;
+        }
+        if ((now - cc_line_seen_ms) > CC_LINE_LOST_MS)
+        {
+            cc_begin_find(now);
         }
         break;
 
@@ -410,8 +448,9 @@ void Corner_Update(void)
         common = CC_FIND_SPEED;
         diff_limit = cc_diff_limit(common);
         diff_cmd = cc_round(CC_HEAD_KP *
-                            cc_norm180(cc_target_yaw +
-                                       (float)(cc_find_dir * cc_find_amp) - yaw));
+                            cc_norm180(cc_target_rel +
+                                       (float)(cc_find_dir * cc_find_amp) -
+                                       cc_rel_yaw));
         diff_cmd -= cc_round(CC_HEAD_KD * rate);
         diff_cmd = cc_clamp(diff_cmd, -diff_limit, diff_limit);
         cc_diff = diff_cmd;
@@ -447,7 +486,8 @@ void Corner_Update(void)
             diff_cmd = cc_round(CC_LINE_KP * line_weight *
                                 (float)(cc_line_pos - 350));
         }
-        diff_cmd += cc_round(CC_HEAD_KP * cc_norm180(cc_target_yaw - yaw) * 0.35f);
+        diff_cmd += cc_round(CC_HEAD_KP *
+                             cc_norm180(cc_target_rel - cc_rel_yaw) * 0.35f);
         diff_cmd -= cc_round(CC_HEAD_KD * rate * 0.35f);
         diff_cmd = cc_clamp(diff_cmd, -diff_limit, diff_limit);
         cc_diff = diff_cmd;
@@ -498,6 +538,6 @@ int Corner_IsBusy(void)
 int Corner_GetPhase(void)      { return (int)cc_phase; }
 int Corner_GetFail(void)       { return (int)cc_fail_code; }
 int Corner_GetYaw(void)        { return cc_round(cc_yaw); }
-int Corner_GetRemainingDeg(void) { return cc_round(cc_norm180(cc_target_yaw - cc_yaw)); }
+int Corner_GetRemainingDeg(void) { return cc_remaining_deg(cc_yaw); }
 int Corner_GetLastLinePos(void) { return cc_last_line_pos; }
 int Corner_GetSearchStep(void) { return cc_find_step; }

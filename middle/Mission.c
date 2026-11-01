@@ -325,6 +325,8 @@ void Mission_Start(void)
     ms_busy             = 0;
     ms_fail             = 0;
     ms_sync_now(Get_Time());
+    ms_run_t0            = Get_Time();
+    ms_elapsed_ms        = 0;
     Corner_Init();
     Track_Detect(1);                /* 打开岔路/普通弯判定 */
     Track_Suppress(MS_START_GUARD_MS);  /* 起步保护: 先离开停车线, 再开始认事件 */
