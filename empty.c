@@ -898,8 +898,9 @@ void Mission_OnDone(void)
     {
         char vs[10];
         fmt_volt(vs, g_bat_v);
-        printf("DONE,task=complete,rooms=4,bat=%s,%d%%,time=%s,utc=%u\r\n",
-               vs, (int)g_bat_pct, TimeSync_GetStr(), (unsigned)TimeSync_GetEpochUtc());
+        printf("DONE,task=complete,rooms=4,bat=%s,%d%%,elapsed=%us,time=%s,utc=%u\r\n",
+               vs, (int)g_bat_pct, (unsigned)(Mission_GetElapsedMs() / 1000U),
+               TimeSync_GetStr(), (unsigned)TimeSync_GetEpochUtc());
     }
 #else
     printf("MDONE done, stopped. t=%s\r\n", TimeSync_GetStr());

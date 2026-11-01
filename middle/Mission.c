@@ -1,25 +1,12 @@
 /*===========================================================================
- * 任务状态机 (移动控制层) —— 循迹 -> 检测路口 -> 判方向 -> 转向 -> 停车 -> 恢复循迹
- *
- * 逻辑全在 Mission_Run() (5ms 调一次); "路线"全在下面的 route[] 表里。
- * 改路线 = 改表; 加功能 = 在 MS_WORK 步里挂 Mission_OnWork()。
- *
- * ---------------------------------------------------------------------------
- * ★★★ 下表是【骨架示例】, 转弯方向/判据请按实际场地标定后再定稿 ★★★
- *      地图(项目7 图1)上的位置参考:
- *        左下 = 模拟停车场(出发)   左中 = 丁字口(往右 2m 是充电区支线)
- *        左上角 = 直角弯           顶部横线
- *        右上 = 1号房间口(竖线往下挂 2/3/4 号房间, 各一个口)
- *        右下角 = 直角弯           右侧 3m 竖线拐回顶部
- *      参考实现(第四组)走的是: 出发 -> 直行穿过左中口 -> 左上角右转 ->
- *        沿顶边直行到 1 号房间 -> 停车测温 -> 掉头 -> ... (他们的方向/角度按他们场地调的)
- * ---------------------------------------------------------------------------
- * 每行的列: 动作 | arg | 退出条件 | 条件参数 | 停车ms | 超时ms | 房间号 | 名字
- *   动作: MS_TRACK 循迹 / MS_BLIND 盲走直行 / MS_TURN IMU定角转 / MS_WAIT 停等
- *         MS_WORK 工作环节(停车+调钩子) / MS_END 收工
- *   退出: MS_EX_CROSS 路口 / MS_EX_ROOM 房间黑块 / MS_EX_TIME 计时 / MS_EX_TURN 转完
- *         / MS_EX_LINE 指定路重新压线 / MS_EX_NONE 只能靠超时
- * ============================================================================*/
+ * Route guide:
+ * - MS_CROSS 0: go straight through a junction and recover the center line.
+ * - MS_CROSS +/-1: continuous 90-degree arc, direction fixed by the table.
+ * - MS_CORNER +/-1: continuous arc after the line leaves the array.
+ * - MS_TURN +/-90 or +/-180: continuous IMU-closed turn with line acquisition.
+ * - Sensor events are raw; only the current route step decides their meaning.
+ * - MISSION_DEBUG_STEPS=N runs the first N steps for staged hardware tests.
+ *===========================================================================*/
 #include "Mission.h"
 #include "XunJi.h"
 #include "ImuTurn.h"
@@ -47,77 +34,6 @@
 /* ---- 起步保护 ---- 车就停在停车线(短横杠)上, 一上电 8 路全黑 -> 会被当成"到口子"。
  * 单击开始后先屏蔽判定这么久, 让车先离开停车线, 再开始认事件。 */
 #define MS_START_GUARD_MS 1200
-
-/* ---- 转弯 (2026-10-06) ----------------------------------------------------
- * MS_ADV_MS: 转弯前先盲走直行这么久, 再原地转。
- *   ★ 为什么必须前移: 8 路灰度装在小车最前方, 传感器"看到路口/弯"时车的中心还没到
- *     路口, 还差一点距离。马上原地转的话, 转完传感器就落到线外 -> 车找不到线。
- *     先直走 MS_ADV_MS 把这段距离补回来, 转完传感器正好还在线的上方。
- *   ★ 标定: 拿尺量"传感器排到两轮中心"的距离 d, 用 d / 实际车速 估一个值再实测微调。
- *     走过头(转完传感器在线前面)就调小, 没走到(转完传感器在线后面)就调大。
- * ------------------------------------------------------------------------- */
-#define MS_ADV_MS       250    /* 转弯前盲走直行的时长 (500 偏长 -> 350 -> 250; 余量由转完的"找线"兜) */
-#define MS_TURN_DEG      90    /* 转弯角度: 本场地所有转弯都是 90 度 */
-
-/* 传感器判出来的侧向 (+1 右 / -1 左) 怎么变成 ImuTurn 的角度 (全工程只此一处映射):
- *   * 以【实测】为准: 2026-10-06 上板验证 delta 正 = 右转(顺时针), 负 = 左转。
- *     (ImuTurn.h 里的注释写的是"正=左转", 与实测相反 -> 按用户约定: 注释不可信, 改这里。)
- *   * 万一换了车/接了别的 IMU 后方向又反了, 只翻这一个宏, 不要去动 ImuTurn。 */
-#define MS_TURN_DIR_FLIP   1    /* 1 = 按实测 (正=右转); 0 = 按 ImuTurn 注释 (正=左转) */
-#if MS_TURN_DIR_FLIP
-#  define MS_DEG_RIGHT   (+90)   /* 右转 */
-#  define MS_DEG_LEFT    (-90)   /* 左转 */
-#else
-#  define MS_DEG_RIGHT   (-90)   /* 右转 */
-#  define MS_DEG_LEFT    (+90)   /* 左转 */
-#endif
-
-/* ---- 转弯的"预防"设计 (2026-10-06 用户原则: 找线只是异常处理, 重点是【别产生异常】) ----
- *   [1] 前移期间也读线 (MS_ADV_READ): 主线在前移中就整段消失 = 其实不是岔路而是直角弯 (b)
- *   [2] ★转角出口闭环 (MS_TURN_SENSOR_EXIT): 收工条件 = "细线回到阵列正中"(Track_LineCentered),
- *       IMU 到角只是兜底 —— 打滑/场地不是正 90 度都能自纠, 落点由传感器保证。(c, 预防主力)
- *   [3] 兜底才找线 (g): 直进 -> 首选侧弧线 -> 镜像弧线 -> 直退 -> 原地扫 -> NOLINE
- * 为什么 [2] 有效: 传感器在车前 d 处, 绕车中心转 θ 时线在阵列上的位置
- *   y = -(O + d*cosθ)/sinθ   (O = 落点横向误差) -> y=0 才是"车轴正压线";
- *   转过 ~60 度之前不可能满足(会被旧线/口子黑区骗), 所以加 MS_TURN_SENSOR_DEG 门槛。 */
-#define MS_ADV_READ         1     /* 1 = 前移期间也读线 */
-#define MS_ADV_GONE_FRAMES  3     /* 前移中连续这么多帧全白 -> 主线没了 = 直角弯 */
-#define MS_TURN_SENSOR_EXIT 1     /* 1 = 转角出口优先用"细线到阵列正中" (IMU 兜底) */
-#define MS_TURN_SENSOR_DEG 60     /* 转过这么多度之后才允许传感器出口 (小角度用) */
-#ifndef MS_TURN_SENSOR_TAIL
-#define MS_TURN_SENSOR_TAIL 25    /* ★大角度还要"离目标角不足这么多度"才允许传感器出口:
-                                   *   90 度 -> 门槛 60;  180 度 -> 门槛 155。
-                                   * 为什么 180 度必须这样: 掉头时线本来就会【合法地】扫过阵列正中
-                                   * 好几次 (房间黑区边缘、支线在阵列下掠过), 而 60~90 度正好是掉头的
-                                   * 正中间 -> 用 60 度门槛会在半路把掉头掐断。
-                                   * (2026-10-07 上板实测: MS_TURN 改走转弯序列后掉头只转一半) */
-#endif
-#define MS_FIND_SPEED     180     /* 找线时前进/后退的 PWM (慢, 别冲过线) */
-#define MS_FIND_MS        600     /* 直退找线时长 */
-#define MS_FIND_MS_SHORT  250     /* (1) 直进找线: 便宜试探, 线多半就在脚下/近处 */
-#define MS_ARC_SPEED      160     /* (2)(3) 弧线找线: 前进 PWM */
-#define MS_ARC_BIAS        60     /* 弧线弯度 = 内外轮差速 (太小横向只走 1cm 级, 太大变原地转) */
-#define MS_ARC_MS         700     /* 单侧弧线走多久 (左右各走一次) */
-#define MS_ARC_FIRST_SIDE   1     /* 先往哪边画弧: +1 右 / -1 左 (另一侧随后镜像) */
-#define MS_SCAN_DEG        60     /* 原地扫描范围: 正负这么多度 */
-#define MS_SCAN_STEP       15     /* 每步转多少度 (别超过 20) */
-#define MS_SCAN_SETTLE     60     /* 每步转完停稳多久才读线 (ms) */
-
-/* ---- MS_TURN 的两种走法 (2026-10-07 用户定的规则, 别再混) ---------------
- *   (a) 180 度掉头 (|arg| >= 180): 【直接原地转】—— 不前移、不进转弯序列、不找线。
- *       掉头前加那 250ms 前移会把车带出工作位置 -> 掉头就做不成了 (2026-10-07 上板实测)。
- *       几何上也不需要: 绕几何中心转 180 度, 传感器从"车前 L"变到"车后 L",
- *       线是顺着航向走的, 前后挪 2L 不影响它压不压线。
- *   (b) 90 度 (MS_TURN, 从支线回主路): 【走转弯序列】——
- *       先盲走 MS_TURN_ADV_MS 再原地转 90, 转完再看一眼线 (找线兜底)。
- *       这个 T 字口和 180 掉头一样是"大面积黑", 但 90 度不补这段, 转完传感器就落在线外。
- * ----------------------------------------------------------------------- */
-#define MS_ADV_FAIL_MS    500    /* 前移期 IMU 一直起不来(没数据/正忙)的额外宽限 -> 停车报警
-                                  * (掉头不前移时也有 500ms 起转宽限, 别太紧) */
-#define MS_SEQ_MAX_MS   15000    /* 整段转弯序列(前移+转+找线)的总看门狗: 超时停车报警 */
-#ifndef MS_TURN_ADV_MS
-#define MS_TURN_ADV_MS  MS_ADV_MS /* MS_TURN 步(180 掉头/回主路)的前移时长; 0 = 不前移 (现场对比用) */
-#endif
 
 /*===========================================================================
  * ★ 怎么按场地填这张表 (2026-10-07)
@@ -272,6 +188,8 @@ static uint32_t ms_step_t0      = 0;    /* 本步开始时刻 (计时/超时用) */
 static uint8_t  ms_turn_started = 0;    /* 本步的 IMU 转向已启动 */
 static uint8_t  ms_work_entered = 0;    /* 本步的 MS_WORK 钩子已调过 */
 static char     ms_status[24];
+static uint32_t ms_run_t0       = 0;    /* 整套任务开始时刻 */
+static uint32_t ms_elapsed_ms   = 0;    /* 任务结束时的总耗时 */
 
 /* ---- 路口/转弯 (2026-10-06) ---- */
 static uint8_t  ms_auto_turn        = 0;   /* 普通弯: 正在"前移+原地转" (转完回到本步继续) */
@@ -280,35 +198,7 @@ static uint8_t  ms_cross_phase      = 0;   /* MS_CROSS 相位: 0=循迹等到口子 1=前
 static uint32_t ms_cross_t0         = 0;   /* 盲走穿口起点 */
 static uint8_t  ms_thru_ok          = 0;   /* 盲走穿口里"线回到中间"的连续帧数 */
 static uint8_t  ms_busy             = 0;   /* 本拍动作没做完(自动转弯/前移中) -> 别判退出条件 */
-static uint8_t  ms_turn_half        = 0;   /* 掉头拆两次 90 度: 已经转完第一段 */
 
-/* ---- 转弯序列的状态 (定义放这里, 因为 Mission_Init/Start 里要复位它) ---- */
-#define TS_IDLE   0
-#define TS_ADV    1
-#define TS_TURN   2
-#define TS_FIND_F 3                    /* (1) 转完直进找线 (先做, 最便宜) */
-#define TS_ARC_A  4                    /* (2) 首选侧画弧找线 (前进 + 侧偏) */
-#define TS_ARC_B  5                    /* (3) 镜像侧画弧 */
-#define TS_FIND_B 6                    /* (4) 直退找线 (覆盖"车开过头, 线在车后") */
-#define TS_SCAN   7                    /* (5) 原地左右扫描 (只覆盖横向, 不用挪位置) */
-#define TS_BACK   8                    /* 扫描完: 转回"线最近"的那一步再收工 */
-static uint8_t  ts_state     = TS_IDLE;
-static uint32_t ts_t0        = 0;      /* 前移起点 */
-static int      ts_adv_ms    = 0;      /* 本次前移时长 (MS_TURN 用 MS_TURN_ADV_MS, 0 = 不前移) */
-static uint8_t  ts_forced_deg = 0;     /* 1 = 角度是外部给的 (MS_TURN 步) -> 串口一定打报告 */
-static uint32_t ts_t_turn    = 0;      /* 起转/扫描每一步的时刻 (+停稳计时) */
-static int      ts_deg       = 0;      /* 本次转向的 ImuTurn 角度 */
-static uint32_t ts_t_find    = 0;      /* 找线阶段计时起点 */
-static uint8_t  ts_adv_gone  = 0;      /* 前移期间"主线整段消失"的连续帧数 */
-static uint8_t  ts_is_corner = 0;      /* 1 = 前移读线确认这是直角弯 (不是岔路) */
-static int      ts_arc_dir   = 1;      /* 当前弧线往哪边 */
-static uint8_t  ts_saw_line  = 0;      /* 转弯过程中看到过线? */
-static int      ts_last_dev  = 0;      /* 最后看到线时, 线偏阵列中心多少 (x10 路, 正 = 偏右) */
-static int      ts_last_deg  = 0;      /* 看到线时转过多少度 */
-static uint8_t  ts_found_ph  = 0;      /* 靠哪一步找到线: 0=转到位 1=直进 2=弧A 3=弧B 4=直退 5=扫描 9=失败 */
-static int      ts_scan_k    = 0;      /* 扫描已走步数 */
-static int      ts_scan_best  = -99;   /* 扫描中"线离阵列中心最近"那一步的相对角度 */
-static int      ts_scan_bestd = 9999;  /* 那一步的偏差 (x10 路) */
 static uint8_t  ms_fail      = 0;      /* 0=正常 1=找线失败(NOLINE) 2=转弯序列超时/起不来(TURN fail) */
 
 /*---------------------------------------------------------------------------
@@ -330,6 +220,10 @@ static void ms_sync_now(uint32_t now)
 
 static void ms_finish(void)
 {
+    if (ms_active)
+    {
+        ms_elapsed_ms = Get_Time() - ms_run_t0;
+    }
     ms_active = 0;
     ms_sub    = SUB_DONE;
     Track_Stop();
@@ -340,7 +234,6 @@ static void ms_finish(void)
 /* 转弯序列被判死/IMU 起不来时的统一收工: 停车 + 标记 + 任务结束 (屏显 TURN fail) */
 static void ms_fail_seq(void)
 {
-    ts_state = TS_IDLE;
     ms_fail  = 2;
     ms_finish();
 }
@@ -410,9 +303,10 @@ void Mission_Init(void)
     ms_cross_phase      = 0;
     ms_thru_ok          = 0;
     ms_busy             = 0;
-    ts_state            = TS_IDLE;
     ms_fail             = 0;
     ms_sync_now(Get_Time());
+    ms_run_t0            = Get_Time();
+    ms_elapsed_ms        = 0;
     Corner_Init();
     Track_Detect(1);                /* 上电保证判定是打开的 */
 }
@@ -429,7 +323,6 @@ void Mission_Start(void)
     ms_cross_phase      = 0;
     ms_thru_ok          = 0;
     ms_busy             = 0;
-    ts_state            = TS_IDLE;
     ms_fail             = 0;
     ms_sync_now(Get_Time());
     Corner_Init();
@@ -461,19 +354,14 @@ char Mission_GetSub(void)
         if (ph == CORNER_PHASE_CAPTURE) return 'C';
     }
     if (ImuTurn_IsBusy())       return 'T';
-    if (ts_state == TS_FIND_F || ts_state == TS_FIND_B) return 'F';   /* 直进/直退找线 */
-    if (ts_state == TS_ARC_A  || ts_state == TS_ARC_B)  return 'A';   /* 弧线找线 */
-    if (ts_state == TS_SCAN   || ts_state == TS_BACK)   return 'X';   /* 原地扫 */
     return 'R';
 }
 
 int Mission_GetFail(void) { return ms_fail; }   /* 1 = 上一次任务因为找不到线停了 (屏显 NOLINE) */
-
-/* ---- 上一次转弯的观测值 (标定用, 屏/串口看) ---- */
-int Mission_GetTurnDev(void)     { return ts_last_dev; }     /* 看到线时偏阵列中心多少 (x10 路, 正=偏右) */
-int Mission_GetTurnDegSeen(void) { return ts_last_deg; }     /* 看到线时转过多少度 */
-int Mission_GetTurnFound(void)   { return ts_found_ph; }     /* 靠哪一步找到线: 0=转到位 1=直进 2=弧A 3=弧B 4=直退 5=扫描 9=失败 */
-int Mission_GetTurnAdvGone(void) { return ts_is_corner; }    /* 1 = 前移时就发现"主线没了" -> 这个口其实是直角弯 */
+uint32_t Mission_GetElapsedMs(void)
+{
+    return ms_active ? (Get_Time() - ms_run_t0) : ms_elapsed_ms;
+}
 
 const char *Mission_GetStepName(void)
 {
@@ -493,308 +381,6 @@ int Mission_GetCrossCnt(void) { return track_cross_cnt; }
 /*---------------------------------------------------------------------------
  * 5ms 推进
  *-------------------------------------------------------------------------*/
-/*---------------------------------------------------------------------------
- * 转弯序列: 盲走前移 MS_ADV_MS -> 原地转 90 度 (方向由传感器判)
- *   ★ 方向: side = +1 右转 / -1 左转 (XunJi 的岔路/普通弯判定给的)
- *   ★ 为什么要前移: 见文件顶部 MS_ADV_MS 的说明 (8 路灰度装在小车最前面)
- *   ★ 前移期间直接写 Motor_SetLeftPWM/RightPWM (盲走), 不经过 track_output 的观察模式闸门
- *---------------------------------------------------------------------------*/
-static void turn_seq_start(int side, int deg_fixed, int adv_ms)
-{
-    /* deg_fixed != 0: 直接用这个角度 (MS_TURN 的 arg / MEMO 换算值);
-     * deg_fixed == 0: 由传感器判出来的侧向映射 (岔路/普通弯) */
-    /* ★ 用户定的规则 (2026-10-07): 【掉头 (180) 不前移, 直接原地转】;
-     *   【从房间支线回到上一个路口 (T 字口, 90 度) 才要前移 MS_TURN_ADV_MS】。
-     *   两个口在传感器看来都是"大面积黑 T 字口", 但一个有前移一个没有 —— 区别在转的角度:
-     *     - 180 掉头: 绕几何中心转 -> 传感器从"车前 L"变到"车后 L", 线顺着航向走,
-     *       前后挪 2L 不影响压线; 前移反而把车带出工作位置/顶到房间尽头 -> 掉头做不成
-     *       (2026-10-07 上板实测: 掉头前多那 250ms, 掉头就没了, 直接进找线兜底)。
-     *     - 90 度转弯 (回主路): 必须补这段, 否则转完传感器落在线外 (见文件头 MS_ADV_MS)。 */
-    if ((deg_fixed != 0) && ((deg_fixed >= 180) || (deg_fixed <= -180))) adv_ms = 0;
-    ts_adv_ms    = (adv_ms > 0) ? adv_ms : 0;      /* 0 = 不前移, 立刻起转 */
-    ts_forced_deg = (deg_fixed != 0) ? 1 : 0;      /* MS_TURN 步: 串口打报告 (排查掉头用) */
-    ts_deg       = (deg_fixed != 0) ? deg_fixed
-                                    : ((side > 0) ? MS_DEG_RIGHT : MS_DEG_LEFT);
-    Track_Detect(0);                       /* [D] 前移+原地转+找线 全过程关掉岔路/普通弯判定 */
-    ts_adv_gone  = 0;
-    ts_is_corner = 0;
-    ts_arc_dir   = MS_ARC_FIRST_SIDE;
-    ts_saw_line  = 0;
-    ts_last_dev  = 0;
-    ts_last_deg  = 0;
-    ts_found_ph  = 0;
-    ts_scan_k    = 0;
-    ts_scan_best = -99;
-    ts_scan_bestd = 9999;
-    ts_state     = TS_ADV;
-    ts_t0        = Get_Time();
-    Track_Stop();                          /* 先停稳, 前移距离才好重复 */
-}
-
-/* 扫描到第 ts_scan_k 步时的【相对起始航向】角度 (用于"回到最近的那一步") */
-static int ts_scan_rel(void)
-{
-    int half = MS_SCAN_DEG / MS_SCAN_STEP;
-    int k    = (ts_scan_k > 2*half) ? 2*half : ts_scan_k;
-
-    return (k <= half) ? (k * MS_SCAN_STEP) : ((2*half - k) * MS_SCAN_STEP);
-}
-
-/* 转弯收工时的观测上报: 只在"异常/要看落点"时打串口
- *   (printf 走 LORA UART3 9600 波特, 一行 ~25 字符 = 26ms 阻塞; 正常转弯不打, 免得卡控制周期) */
-static void ts_report(void)
-{
-    /* 正常 90 度岔路/普通弯 (靠传感器出口收工) 不打, 免得 9600 波特拖慢控制周期;
-     * MS_TURN 步 (掉头 / 回主路) 【一定打】 —— 这一行是排查掉头的唯一凭据:
-     *   d = 目标角  r = 结束原因 (0=到位 1=被停 2=IMU掉线 3=超时 4=越走越远/被顶住)
-     *   g = 前移时主线就没了(其实是直角弯)  s = 转过中看到线  y = 看到线时线偏阵列中心
-     *   f = 靠哪一步找到线 (0=转到位 1=直进 2=弧A 3=弧B 4=直退 5=扫描 9=失败) */
-    if (!ts_forced_deg && !ts_is_corner && (ts_found_ph == 0)) return;
-
-    printf("TURN d%+d r%d g%d s%d y%+d f%d\r\n",
-           ts_deg, ImuTurn_GetDoneReason(), ts_is_corner, ts_saw_line, ts_last_dev, ts_found_ph);
-}
-
-/* 找线各阶段共用: 读到线就收工 (返回 1) */
-static int ts_find_exit(int phase)
-{
-    Track_ReadOnce();
-    if (!Track_LineFound()) return 0;
-    Track_Stop();
-    ts_found_ph = (uint8_t)phase;
-    ts_report();
-    ts_state = TS_IDLE;
-    return 1;
-}
-
-/* 返回 1 = 整段 (前移 + 转向 + 找线) 做完 */
-static int turn_seq_update(void)
-{
-    /* 总看门狗: 整段序列 (前移+转+找线) 跑太久 = 某一步卡住了 (IMU 没数据/一直忙) ->
-     * 停车报警, 别让车带着"没完成的转向"往下走 */
-    if ((Get_Time() - ts_t0) >= (uint32_t)MS_SEQ_MAX_MS)
-    {
-        Track_Stop();
-        printf("TURNSEQ timeout step %d\r\n", ms_step);
-        ms_fail_seq();
-        return 1;
-    }
-
-    switch (ts_state)
-    {
-    case TS_ADV:                                            /* (0) 盲走直行: 补上传感器前伸的距离 */
-        /* [b] 前移期间也读线: 主线还在? 关键判据 ——
-         *   岔路: 主线继续 -> 阵列中心一直有线;  直角弯: 主线拐走了 -> 阵列会整段变白。
-         *   所以"前移中就白了好几天"= 这个口其实是直角弯 (记下来, 屏/串口能看到语义纠正)。 */
-        if (MS_ADV_READ)
-        {
-            Track_ReadOnce();
-            if (track_nblack == 0) { if (ts_adv_gone < 250) ts_adv_gone++; }
-            else                   { ts_adv_gone = 0; ts_is_corner = 0; }
-            if (ts_adv_gone >= MS_ADV_GONE_FRAMES) ts_is_corner = 1;
-        }
-        if ((Get_Time() - ts_t0) >= (uint32_t)(ts_adv_ms + MS_ADV_FAIL_MS))
-        {
-            /* IMU 一直起不来 (没数据 / 一直被占): 再等就是白冲这 300ms 还在往前开 -> 停车报警 */
-            Track_Stop();
-            printf("TURNSTALL step %d\r\n", ms_step);
-            ms_fail_seq();
-            return 1;
-        }
-        if ((Get_Time() - ts_t0) >= (uint32_t)ts_adv_ms)   /* ts_adv_ms = 0 -> 立刻起转 (不前移) */
-        {
-            Track_Stop();
-            if (!ImuTurn_IsBusy() && (ImuTurn_TurnDeg(ts_deg, 0) == 0))
-            {
-                ts_state  = TS_TURN;
-                ts_t_turn = Get_Time();
-                if (ts_forced_deg)                        /* MS_TURN 步: 记下"转向真的发出去了" */
-                    printf("TGO %+d a%d\r\n", ts_deg, ts_adv_ms);
-            }
-            /* 启动失败 (IMU 正忙/没数据): 下一拍再试;
-             * 宽限 MS_ADV_FAIL_MS 用完还起不来 -> 上面那个分支停车报警 (MS_TURN 步的 timeout_ms 不兜这个) */
-        }
-        else
-        {
-            Motor_SetLeftPWM(MS_BLIND_SPEED);
-            Motor_SetRightPWM(MS_BLIND_SPEED);
-        }
-        return 0;
-
-    case TS_TURN:                                           /* (2) 原地转: 出口优先用传感器 (c) */
-        {
-            int diff = (int)ImuTurn_GetDiff();               /* 剩余角度 (带符号) */
-            int ad   = (diff < 0) ? -diff : diff;
-            int prog = ((ts_deg < 0) ? -ts_deg : ts_deg) - ad;   /* 已经转过多少度 */
-
-            if (prog < 0) prog = 0;
-
-            /* [e] 每拍读线 + 记下(转过多少度, 线在阵列上的位置): 标定/诊断用
-             *   (线位置 x10 路, 正 = 偏阵列右端; 屏幕/串口能看) */
-            Track_ReadOnce();
-            if (track_nblack > 0)
-            {
-                int i, sum = 0, n = 0;
-                for (i = 0; i < 8; i++) if (!((track_bits >> i) & 1)) { sum += i; n++; }
-                if (n)
-                {
-                    ts_saw_line = 1;
-                    ts_last_dev = sum * 10 / n - 35;
-                    ts_last_deg = prog;
-                }
-            }
-
-            /* [c] *预防主力*: 细线回到阵列正中 = 车已经转到位 + 线在车轴正下方 -> 立刻收工。
-             *   门槛 = max(MS_TURN_SENSOR_DEG, |目标角| - MS_TURN_SENSOR_TAIL):
-             *     90 度转弯 -> 60 度 (老行为不变);  180 度掉头 -> 155 度 (只在快到终点时才认)。
-             *   转过门槛前被"正中"骗到就是掉头被掐断 (见 MS_TURN_SENSOR_TAIL 说明)。 */
-            {
-                int need = (ts_deg < 0) ? -ts_deg : ts_deg;
-
-                need -= MS_TURN_SENSOR_TAIL;
-                if (need < MS_TURN_SENSOR_DEG) need = MS_TURN_SENSOR_DEG;
-
-                if (MS_TURN_SENSOR_EXIT && (prog >= need) && Track_LineCentered())
-                {
-                    ImuTurn_Stop();
-                    ts_found_ph = 0;
-                    ts_report();
-                    ts_state = TS_IDLE;
-                    return 1;
-                }
-            }
-
-            if (!ImuTurn_IsBusy())                           /* IMU 到角: 正常收工 -> 顺手试找线 */
-            {
-                ts_report();
-                ts_state  = TS_FIND_F;
-                ts_t_find = Get_Time();
-            }
-            return 0;
-        }
-
-    case TS_FIND_F:                                          /* (1) 直进找线 (最便宜, 先试) */
-        if (ts_find_exit(1)) return 1;
-        if ((Get_Time() - ts_t_find) >= (uint32_t)MS_FIND_MS_SHORT)
-        {
-            Track_Stop();
-            ts_state  = TS_ARC_A;
-            ts_t_find = Get_Time();
-            return 0;
-        }
-        Motor_SetLeftPWM(MS_FIND_SPEED);
-        Motor_SetRightPWM(MS_FIND_SPEED);
-        return 0;
-
-    case TS_ARC_A:                                           /* (2)(3) 弧线找线: 前进 + 侧偏 */
-    case TS_ARC_B:
-        if (ts_find_exit(ts_state == TS_ARC_A ? 2 : 3)) return 1;
-        if ((Get_Time() - ts_t_find) >= (uint32_t)MS_ARC_MS)
-        {
-            Track_Stop();
-            if (ts_state == TS_ARC_A)                        /* 首选侧走完 -> 镜像走另一侧 */
-            {
-                ts_state   = TS_ARC_B;
-                ts_arc_dir = -ts_arc_dir;
-            }
-            else
-            {
-                ts_state = TS_FIND_B;                        /* 两侧弧都走完 -> 退回来找 */
-            }
-            ts_t_find = Get_Time();
-            return 0;
-        }
-        /* 左轮快 = 右转 (与循迹层同一套符号); 弯度 = MS_ARC_BIAS
-         * 横向覆盖 = R*(1-cos φ): 差速太小(弧太直)横向只有 1cm 级, 要覆盖 3~4cm 得让航向扫 40~60 度 */
-        if (ts_arc_dir > 0)
-        {
-            Motor_SetLeftPWM (MS_ARC_SPEED + MS_ARC_BIAS);
-            Motor_SetRightPWM(MS_ARC_SPEED - MS_ARC_BIAS);
-        }
-        else
-        {
-            Motor_SetLeftPWM (MS_ARC_SPEED - MS_ARC_BIAS);
-            Motor_SetRightPWM(MS_ARC_SPEED + MS_ARC_BIAS);
-        }
-        return 0;
-
-    case TS_FIND_B:                                          /* (4) 直退找线 (线在车后) */
-        if (ts_find_exit(4)) return 1;
-        if ((Get_Time() - ts_t_find) >= (uint32_t)MS_FIND_MS)
-        {
-            Track_Stop();
-            ts_state  = TS_SCAN;
-            ts_scan_k = 0;
-            ts_t_turn = Get_Time();
-            return 0;
-        }
-        Motor_SetLeftPWM (-MS_FIND_SPEED);
-        Motor_SetRightPWM(-MS_FIND_SPEED);
-        return 0;
-
-    case TS_SCAN:                                            /* (5) 原地左右扫描 (最后兜底) */
-        if (ImuTurn_IsBusy()) return 0;
-        if ((Get_Time() - ts_t_turn) < (uint32_t)MS_SCAN_SETTLE) return 0;   /* 每步停稳一下再读 */
-        if (ts_find_exit(5)) return 1;
-
-        /* 记下"线离阵列中心最近"的那一步 (扫完还找不到时退回到这里) */
-        if (track_nblack > 0)
-        {
-            int i, sum = 0, n = 0, d;
-            for (i = 0; i < 8; i++) if (!((track_bits >> i) & 1)) { sum += i; n++; }
-            if (n)
-            {
-                d = sum * 10 / n - 35;
-                if (d < 0) d = -d;
-                if (d < ts_scan_bestd) { ts_scan_bestd = d; ts_scan_best = ts_scan_rel(); }
-            }
-        }
-
-        {
-            int half = MS_SCAN_DEG / MS_SCAN_STEP;
-            int dir;
-
-            if      (ts_scan_k <  half) dir = +1;            /* 先往一侧扫 */
-            else if (ts_scan_k < 2*half) dir = -1;           /* 再扫回来, 过中线到另一侧 */
-            else
-            {
-                Track_Stop();
-                if (ts_scan_best > -90)                      /* 见过线: 转回"线离中心最近"的那一步 */
-                {
-                    int back = ts_scan_best - ts_scan_rel();
-
-                    if ((back != 0) && (ImuTurn_TurnDeg(back, 0) == 0))
-                    {
-                        ts_state  = TS_BACK;
-                        ts_t_turn = Get_Time();
-                        return 0;
-                    }
-                    ts_state = TS_IDLE;
-                    return 1;
-                }
-                /* 一次都没见到线: 停车报警 (不让它继续盲冲) */
-                ts_state = TS_IDLE;
-                ms_fail  = 1;
-                printf("NOLINE step %d\r\n", ms_step);
-                ts_report();
-                ms_finish();
-                return 1;
-            }
-            ts_scan_k++;
-            ImuTurn_TurnDeg(dir * MS_SCAN_STEP, 0);
-            ts_t_turn = Get_Time();
-        }
-        return 0;
-
-    case TS_BACK:                                            /* (6) 转回线最近的那一步, 转完收工 */
-        if (!ImuTurn_IsBusy()) { ts_state = TS_IDLE; return 1; }
-        return 0;
-
-    default:
-        return 1;
-    }
-}
-
 /* "线回到阵列中间" —— 盲走穿口结束时机的判据: 压线路数少, 且都落在中心那几路 */
 static int line_is_clean(void)
 {
@@ -895,6 +481,7 @@ void Mission_Run(void)
                     ms_cross_phase = 0;
                     ms_auto_turn   = 0;
                     Track_Reset();
+                    Corner_Init();
                     ms_next_step(now);
                     return;
                 }
@@ -960,6 +547,7 @@ void Mission_Run(void)
                     Track_Detect(1);
                     Track_Suppress(TRACK_SUPPRESS_MS);
                     Track_Reset();
+                    Corner_Init();
                     if (ms_active) ms_next_step(now);
                 }
             }
@@ -1007,6 +595,7 @@ void Mission_Run(void)
                 Track_Detect(1);
                 Track_Suppress(TRACK_SUPPRESS_MS);
                 Track_Reset();
+                Corner_Init();
                 if (ms_active) ms_next_step(now);
             }
             return;
