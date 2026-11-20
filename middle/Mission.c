@@ -15,7 +15,7 @@
 #include "Timer.h"
 #include "stdio.h"
 
-#define MS_BLIND_SPEED   300    /* MS_BLIND 没给 PWM 时的直行速度 */
+#define MS_BLIND_SPEED   350    /* MS_BLIND 没给 PWM 时的直行速度 */
 
 /* ---- MS_WORK 房间/工作区窗口 (2026-10-14 加语音播报后重定) ----
  * 这一行 = 车停在房间前, 整个工作环节允许占用的时间上限:
