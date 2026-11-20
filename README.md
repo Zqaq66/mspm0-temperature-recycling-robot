@@ -2,6 +2,18 @@
 
 基于 TI MSPM0G3507 的四轮移动机器人固件与载板设计资料。项目面向移动测温、房间巡检和物品回收任务，包含循迹导航、航向闭环、红外测温、语音提示、无线回传、LCD 显示及 PCB 载板设计。
 
+## 项目交付物
+
+- [项目技术总结](docs/PROJECT_SUMMARY.md)
+- [匿名技术报告 DOCX](docs/deliverables/project-report.docx)
+- [匿名技术报告 PDF](docs/deliverables/project-report.pdf)
+- [室内自主运行演示](docs/media/demo-indoor.mp4)
+- [室外自主运行演示](docs/media/demo-outdoor.mp4)
+- [室内数据回传截图](docs/media/indoor-data-return.png)
+- [室外数据回传截图](docs/media/outdoor-data-return.png)
+
+公开材料已做匿名化处理，不包含姓名、学号、作者元数据、音频或可识别人像。
+
 ## 主要功能
 
 - 使用 AuroraT8 灰度传感器完成循迹、路口和支路识别。
@@ -63,4 +75,4 @@
 
 ## 状态
 
-仓库持续记录机器人固件、任务流程和载板设计的开发进展。硬件行为仍需在实车、真实电源和对应模块上验证，不能仅以编译通过作为系统功能完成的依据。
+当前 `main` 分支记录固件、任务流程、载板设计和匿名化演示材料的最终版本。Keil 全量重建结果为 `0 Error(s), 0 Warning(s)`，载板交叉检查 62 项全部通过。演示材料来自实车调试过程；本次发布未重新执行硬件在环测试，后续修改仍应在实车、真实电源和对应模块上验证。
