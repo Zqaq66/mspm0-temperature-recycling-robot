@@ -43,6 +43,19 @@
 
 详细引脚定义、电源树和上电检查流程见 [docs/PCB-接线汇总与注意事项.md](docs/PCB-接线汇总与注意事项.md) 与 [pcb/design_guide.md](pcb/design_guide.md)。上电前必须核对实物模块排针定义，尤其注意载板 3.3 V 与天猛星板载 3V3 不得直接并联。
 
+## 载板原理图与 PCB
+
+载板原理图与 PCB 布局布线用嘉立创EDA专业版完成，文件在 [`pcb/carrier-board/`](pcb/carrier-board/)。
+
+- 原理图 A3 单页、43 个元件，按电源 / TMX 主控 / 电机驱动 / 编码器 / 传感器通信 / 按键分区；64 个网络，DRC 0 error。
+- TMX 使用 LCKFB-TMX-MSPM0G3507 真实器件，只接 1 个 5V、2 个 GND，3V3 引脚 NC，避免与载板 +3V3 并联；TMX 由 +5V 经 SS34 供电。
+- PCB 120×100mm 双层板，顶/底层 GND 实心铺铜，电源/电机主干约 2.0mm、信号线 12mil；DRC 0 违规、ratline 0，232 个焊盘与原理图引脚逐项比对差异 0。
+- 待实物核对：板框/安装孔、F1 1812 5A 自恢复保险、各模块排针顺序与天线朝向。核对前 Gerber 仅备查、不要直接打样。
+
+![载板原理图](pcb/carrier-board/DZZH_carrier_sch.png)
+
+![PCB 顶层](pcb/carrier-board/DZZH_carrier_pcb_top.png)
+
 ## 目录结构
 
 | 目录 | 内容 |
